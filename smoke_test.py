@@ -15,9 +15,10 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")     # 无头运行：不进真
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import warlords as W
+import warlord as W
 
 SEEDS = (1, 7, 42, 2026)
+P1_VERSION = P2_VERSION = "梅"    # 回归基线：两边都用冻结的参照版，输出才可比
 
 
 def run(seed, draw=False, max_frames=200000):
@@ -31,12 +32,13 @@ def run(seed, draw=False, max_frames=200000):
     game = W.Game(seed=seed)
     game.start_match(players=2)
     game.controllers = {W.P1: W.AI, W.P2: W.AI}      # 两边都托管，整局无人操作
+    game.set_ai_versions(P1_VERSION, P2_VERSION)     # 回归基线一直是"梅版内部对打"
 
     frames = battle_frames = 0
     while not game.over and frames < max_frames:
         battle = game.battle                         # 照 play_match 每帧的顺序来
         if battle is not None:
-            battle.update()                          # 掉血动画放完后自动进入下一步
+            battle.update(dt=10**9)                          # 掉血动画放完后自动进入下一步
             W.ai_pump(game)                          # 轮到电脑就让它走一步
             if draw:
                 battle.draw(screen, (0, 0))

@@ -490,7 +490,13 @@ def _do(sim, gen, kind, cell, info, rng_seed):
         gen.move_points = max(0, gen.move_points - info)
         gen.add_stamina(info * GRAIN_HEAL)
     else:
-        gen.move_points = max(0, gen.move_points - 1)
+        # 钩子取自真实对局那一套（攻方的收手、守方的点将），搜索里这一仗的攻守决策与实战一致。
+        #
+        # **行动力不在这里扣**：强攻的两笔账（`ATTACK_COST` + 没进占时的 `ATK_RETREAT_COST`）
+        # 都由 `tactics._simulate` 结清，理由见那里——关键是**扣款必须在"打"之前**，那一仗里的
+        # `can_retreat` 才看得到攻方付完冲锋费之后还剩多少行动力（照真对局的顺序）。
+        # 早先在这里先扣 1 点再进模拟，行动力 1 的武将就会被 `gen.exhausted` 的早退闸
+        # 把整仗跳过：守军纹丝不动，搜索却以为打过。
         kills, _driven, _taken, _died, _rounds = resolve_assault(
             sim, gen, cell, random.Random(rng_seed),
             atk_should_hold, defense.ai_pick_defender)

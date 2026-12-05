@@ -30,7 +30,7 @@ from collections import deque, namedtuple
 
 from config import neighbors, parse_map
 from constants import (
-    ATK_RETREAT_COST, CITY, CITY_DEFENSE_MULT, GRID, LOSS_MAX_PER_MIGHT, MAP_FILE,
+    ATK_RETREAT_COST, ATTACK_COST, CITY, CITY_DEFENSE_MULT, GRID, LOSS_MAX_PER_MIGHT, MAP_FILE,
     OBSTACLE, P1, P2, RETREAT_MAX, SCORE_GENERAL_BASE, SCORE_GRAIN, SCORE_TERRAIN,
 )
 
@@ -183,16 +183,23 @@ def retreat_spot(game, gen, threat_from, cell=None):
     return min(spots, key=lambda s: (spots[s], -path_steps(threat_from, s)))
 
 class Snapshot:
-    """临时把局面改一改再算分用的存档（位置、体力、死活、守城加成、粮草）；算完**必须**原样还回去。"""
+    """临时把局面改一改再算分用的存档（位置、体力、死活、守城加成、**行动力**、粮草）；算完**必须**原样还回去。
+
+    **行动力要存**（`move_points`）：`_simulate` 现在会结清强攻那两笔账（见那里的说明），而
+    `plan_assault` 会把同一仗包在 `Snapshot` 里推一遍再还原——不还行动力，那一笔扣费就会留在
+    局面上（"只推演、不改局面"的承诺就破了）。
+    """
 
     def __init__(self, game):
         self.game = game
-        self.saved = [(g, g.row, g.col, g.stamina, g.alive, g.city_boost) for g in game.generals]
+        self.saved = [(g, g.row, g.col, g.stamina, g.alive, g.city_boost, g.move_points)
+                      for g in game.generals]
         self.grain = dict(game.grain)
 
     def restore(self):
-        for gen, row, col, stamina, alive, boost in self.saved:
-            gen.row, gen.col, gen.stamina, gen.alive, gen.city_boost = row, col, stamina, alive, boost
+        for gen, row, col, stamina, alive, boost, mp in self.saved:
+            (gen.row, gen.col, gen.stamina, gen.alive, gen.city_boost,
+             gen.move_points) = row, col, stamina, alive, boost, mp
         self.game.grain.clear()
         self.game.grain.update(self.grain)
 
@@ -280,10 +287,23 @@ def _simulate(game, gen, cell, rng, should_hold, pick):
 
     守军站在城池里就先抬体力（照真实 `Battle` 的守城加成），打完再压回去。
     **守方死战不退——活下来的守将不挪窝，仍守着这一格**（不调用 `retreat_spot`）。
+
+    **攻方的行动力在这里结清**（照真对局的顺序 `Game.charge` -> 交战 -> `Battle.apply` /
+    `request_retreat`）：先扣 `ATTACK_COST`（踏进去那一笔），再打——这一仗里的 `can_retreat`
+    才看得到"攻方付完冲锋费之后还剩多少行动力"；**没进占**（守军还在 / 自己倒下 / 收手撤退）
+    补扣 `ATK_RETREAT_COST`。调用方（`_do`）**不要再自己扣**，否则两边各扣一次。
+
+    **为什么扣款必须在"打"之前、且不能提前由 `_do` 扣**：下面有一道 `gen.exhausted`
+    （行动力 <= 0）的早退闸，意思是"这人本回合已经动完了、打不了"。行动力正好 1 的武将冲进去、
+    若先把 1 点扣成 0 再进模拟，早退闸会把这**一整仗跳过**——守军纹丝不动、攻方不进占也不掉血，
+    搜索却以为自己打过，于是排出一堆真局面上根本不存在的走法（"攻下一格、再跑到别处"这种链）。
+    真对局里行动力 1 是**照打**的，只是不许撤退（付不起 `ATK_RETREAT_COST`），结果只有两种：
+    进占、或者阵亡。所以扣款放在早退闸**之后**。
     """
     defenders = [g for g in game.generals_at(*cell) if g.owner != gen.owner]
     if not defenders or gen.exhausted:
         return (), (), False, False, 0
+    gen.move_points = max(0, gen.move_points - ATTACK_COST)   # 冲锋费（见上面"顺序"那段）
     city = game.grid[cell[0]][cell[1]] == CITY
     if city:
         for dfd in defenders:
@@ -293,6 +313,10 @@ def _simulate(game, gen, cell, rng, should_hold, pick):
     if city:
         for dfd in defenders:
             dfd.drop_city_boost()                     # 打完压回原比例（照真实 finish，活死都压）
+    if not (taken and not died):
+        # 没进占：撤退那一笔也结清（`max(0, …)` 会把"付不起"夹住——行动力 1 只能结第一笔，
+        # 与真对局一致：付不起 `ATK_RETREAT_COST` 时本来就不给撤退）。
+        gen.move_points = max(0, gen.move_points - ATK_RETREAT_COST)
     return kills, driven, taken, died, battle.round
 
 def plan_assault(game, gen, cell, rng, should_hold, pick):

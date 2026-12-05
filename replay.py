@@ -13,11 +13,15 @@
 事件**按发生的先后顺序**写进去，写完一行就 flush——所以游戏中途崩了，文件里也已经
 记到崩之前那一步。看懂原始 JSONL 不方便，直接丢给自带的小查看器：
 
-    python replay.py replays/xxx.jsonl          # 完整复盘
-    python replay.py replays/xxx.jsonl --brief  # 只看每回合快照和终局
-    python replay.py replays/xxx.jsonl --gui    # 开窗口，按 ← → 一帧一帧看棋盘
+    python replay.py replays/xxx.jsonl          # 默认：开窗口，按 ← → 一帧一帧看棋盘
+    python replay.py --batches                  # 列出 replays/ 里有哪些批次（新→旧）
+    python replay.py --last 9 --text            # 最近一批里的第 9 局，命令行里看
+    python replay.py --batch 74792 --last 9     # 指定批次 p74792 里的第 9 局
+    python replay.py replays/xxx.jsonl --text    # 不开窗口，只在命令行里看
+    python replay.py replays/xxx.jsonl --brief  # 只看每回合快照和终局（本就是文字那一档）
 
-录像只在有电脑参与的局里写（`Game` 开局时按 `REPLAY` 常量决定），写文件不碰
+录像在人机对战和 2P 同机下都会写（`Game` 开局时看 `warlord._RECORDING_ENABLED`，
+它等于「`constants.REPLAY` 打开 且 不在手机上」）。写文件不碰
 `game.rng`，所以**同一局面跑出来还是一模一样**，不影响胜负判定与回归测试。
 
 这个模块平时是被对局进程 import 的（`Game.start_recording`），所以**顶层不 import
@@ -27,19 +31,111 @@ pygame**，图形复盘要用到的 pygame / warlord 都留到 `play()` 里面�
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 
 from constants import (
     ATK_RETREAT_COST, BOARD, CITY, CITY_DEFENSE_MULT, C_ATTACK, C_BG, C_CUNNING,
     C_GRAIN, C_PANEL, C_SELECT, C_TEXT, C_TEXT_DIM, C_WARN, FACTION_SHORT, FPS,
-    GRAIN_PER_CITY, MARGIN, MAX_STAMINA, PLAYER_COLOR, SIDEBAR, STRATAGEM_MOVE_COST,
+    GRAIN_PER_CITY, MARGIN_Y, MAX_STAMINA, PLAYER_COLOR, SIDEBAR, STRATAGEM_MOVE_COST,
     STRATAGEM_STAMINA_COST, TERRAIN_NAME, TURN_LIMIT, WIN_H, WIN_W,
 )
 
 REPLAY_DIR = Path(__file__).with_name("replays")
 FORMAT = 1
 _seq = 0                    # 进程内计数，让同一秒的多个**进程**也能分开（见 _unique_path）
+
+# 录像文件名：`时间戳-序号-s种子-双方-pPID[-撞名序号].jsonl`（见 `_unique_path`）。
+# "第几局"就是中间的**序号**（`{_seq:03d}`，一次批量对战中逐局递增）。
+_REPLAY_NAME = re.compile(
+    r"^(?P<stamp>\d{8}-\d{6})-(?P<seq>\d+)-(?P<rest>.*)-p(?P<pid>\d+)(?:-\d+)?\.jsonl$")
+
+
+def _replay_groups(directory=None):
+    """把 `replays/` 下的录像按**批次**归拢 -> {批次号: [(时间戳, 序号, 路径)]}。
+
+    批次号就是文件名里的 `p<pid>`——写这组录像的那个进程（见 `resolve_replay` 的说明）。
+    """
+    d = Path(directory) if directory else REPLAY_DIR
+    groups = {}                                      # 批次号 -> [(时间戳, 序号, 路径)]
+    for f in d.glob("*.jsonl"):
+        m = _REPLAY_NAME.match(f.name)
+        if m:
+            groups.setdefault(m["pid"], []).append((m["stamp"], int(m["seq"]), f))
+    if not groups:
+        raise SystemExit(f"{d} 里没有录像（*.jsonl）。")
+    return groups
+
+
+def _batch_id(text):
+    """命令行给的批次号 -> 规范化后的字符串（`74792` 和 `p74792` 都认）。"""
+    t = str(text).strip()
+    return t[1:] if t[:1] in ("p", "P") else t
+
+
+def _batch_rows(groups, pid):
+    """这一批的录像 -> [(序号, 路径), ...]（按序号升序）。"""
+    return [(seq, f) for _stamp, seq, f in sorted(groups[pid], key=lambda t: t[1])]
+
+
+def _batch_stamp(groups, pid):
+    """这一批**最早那一局**的时间戳（列表里用来标"这批是什么时候跑的"）。"""
+    return min(s for s, _, _ in groups[pid])
+
+
+def _fmt_stamp(stamp):
+    """`20261120-155738` -> `2026-11-20 15:57`（到分就够认了）。"""
+    return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
+
+
+def _known_batches(groups, limit=6):
+    """现有批次 -> 一串（新到旧），给报错信息用；只列**最近 `limit` 个**（全量走 `--batches`）。"""
+    order = sorted(groups, key=lambda k: max(s for s, _, _ in groups[k]), reverse=True)
+    head = "、".join(f"p{k}" for k in order[:limit])
+    more = f"，另有 {len(order) - limit} 批" if len(order) > limit else ""
+    return f"{head}{more}（用 --batches 看全部）"
+
+
+def list_batches(directory=None):
+    """把 `replays/` 里的批次摊出来（新 → 旧）-> None（直接 print）。"""
+    groups = _replay_groups(directory)
+    order = sorted(groups, key=lambda k: max(s for s, _, _ in groups[k]), reverse=True)
+    print(f"批次（新 → 旧，共 {len(order)} 批）：")
+    for pid in order:
+        rows = _batch_rows(groups, pid)
+        seqs = [q for q, _ in rows]
+        span = f"{min(seqs)}~{max(seqs)}" if len(seqs) > 1 else str(seqs[0])
+        print(f"  p{pid:<8s} {_fmt_stamp(_batch_stamp(groups, pid))}  "
+              f"共 {len(rows)} 局（序号 {span}）")
+    print("\n用法：--batch <批次号> --last <序号>   （例：--batch 74792 --last 9）")
+
+
+def resolve_replay(game_no, directory=None, batch=None):
+    """按「**某一批**里的第 n 局」挑一份录像 -> Path。
+
+    一次批量对战（`ai_match.py` / `ai_time.py` 那种）跑在一个进程里，写出的录像共享同一个
+    `p<pid>`——这就是**批次**；局号就是文件名中间那个序号（001、002……）。所以"第 n 局"=
+    **这一批里序号为 n** 的那一份。
+
+    `batch` **不给**就取**最近的那一批**（`--last 9` 的老行为）；给了 `--batch 74792` 就去
+    那一批里找（`74792` 和 `p74792` 都认）。**"最近"按时间比，不能按 pid 数值比**：pid 是
+    进程号、会被系统回收复用，数值更大的那个未必更晚跑（本仓库里就有 pid 99285 是上午、
+    35164 是下午的情况）。
+    """
+    groups = _replay_groups(directory)
+    if batch is None:
+        pid = max(groups, key=lambda k: max(s for s, _, _ in groups[k]))   # 时间最晚的那一批
+    else:
+        pid = _batch_id(batch)
+        if pid not in groups:
+            raise SystemExit(f"没有批次 p{pid}。最近的批次：{_known_batches(groups)}")
+    rows = _batch_rows(groups, pid)
+    for seq, f in rows:
+        if seq == game_no:
+            return f
+    raise SystemExit(f"批次 p{pid} 里没有第 {game_no} 局"
+                     f"（这一批有的是：{[q for q, _ in rows]}）。")
 
 
 def _stamp():
@@ -83,20 +179,34 @@ class Recorder:
         REPLAY_DIR.mkdir(exist_ok=True)
         _seq += 1
         if path is None:
-            # 文件名带上这局是谁在打：两个版本名（菊 vs 梅），或 2P 同机
-            tag = ("2p" if self._is_human_match(game)
-                   else "vs".join(game.ai_version(p) for p in (0, 1)))
-            path = _unique_path(f"{_stamp()}-{_seq:03d}-s{game.seed}-{tag}")
+            # 文件名带上这局是谁在打，形如 `...-s12345-蜀人vs魏菊-...`：
+            #   * 人类操控的那一方标 **"人"**（看 `game.human_side`），另一方标版本名——
+            #     从前人类那侧也写版本名（`ai_versions` 里人类那格没被清，留着默认值），
+            #     于是人机局会显示成"菊vs菊"，看不出是人在打。
+            #   * 两边都是人（2P 同机）就是两侧各标一次"人"，自然写成 `人vs人`——不必单独分支。
+            # **种子为 None 时不留 `sNone`**（人机对战不指定随机种子）：那种局没法按种子复现，
+            # 文件名里多一段 `sNone` 只是噪声。
+            tag = "vs".join(self._live_side_tag(game, p) for p in (0, 1))
+            seed_part = "" if game.seed is None else f"-s{game.seed}"
+            path = _unique_path(f"{_stamp()}-{_seq:03d}{seed_part}-{tag}")
         self.path = Path(path)
         self.file = open(self.path, "w", encoding="utf-8")
         self.closed = False
         self._header(game)
 
     @staticmethod
-    def _is_human_match(game):
-        """两边都是人（2P 同机）——那种局不该走到这儿（没电脑就不录），只是兜底。"""
+    def _live_side_tag(game, player):
+        """**开局时**一位玩家在文件名里的标签：人类 -> "人"，电脑 -> 版本名（"菊"/"梅"…）。
+
+        读 `game.controllers`（真值来源，比 `human_side` 更准）。与模块级 `_side_tag`（复盘时
+        从 header 读）是同一套说法，只是一个看 `game`、一个看录像头部。
+
+        **2P 同机（两边都是人）**自然得到 `人vs人`，不需要为此单开一条分支。
+        """
         from constants import AI
-        return AI not in game.controllers.values()
+        if game.controllers.get(player) != AI:
+            return "人"
+        return game.ai_version(player) or "电脑"
 
     # ---------------- 底层 ----------------
     def event(self, kind, **data):
@@ -115,10 +225,17 @@ class Recorder:
 
     # ---------------- 各类事件 ----------------
     def _header(self, game):
-        """开局：种子、模式、双方版本、地图、名册。地图是静态的，只写这一次。"""
+        """开局：种子、模式、双方版本、地图、名册。地图是静态的，只写这一次。
+
+        **人类那一方在 `ai` 里写「人」**（不是版本名）：`Game.start_match` 会把两边的
+        `ai_versions` 都填成同一版（人类那格也填，免得 2P 切回来留旧值），照抄下来 header 就
+        成了"菊vs菊"——下游（`eval/initial_diff_elo.py` 按 `ai` 认双方、算等级分）会把这场
+        人机局当成**同版本自战**，给 AI 的等级分注入噪声。所以这里按 `controllers` 判一次：
+        人类那格写「人」。静态字段（地图、名册）照旧。
+        """
         self.event("header", v=FORMAT, seed=game.seed,
                    players=game.players, human_side=game.human_side,
-                   ai={_key(p): game.ai_version(p) for p in (0, 1)},
+                   ai={_key(p): self._live_side_tag(game, p) for p in (0, 1)},
                    map=[list(row) for row in game.grid],
                    places=[[r, c, name] for (r, c), name in game.places.items()],
                    roster={_key(p): [[s.name, s.might, s.intellect]
@@ -126,9 +243,14 @@ class Recorder:
                    stamp=time.strftime("%Y-%m-%d %H:%M:%S"))
 
     def turn(self, game):
-        """回合开始的快照。"""
+        """回合开始的快照。
+
+        **带上 `seed`**（`game.seed`）：搜索里的战斗推演种子由 `(seed, turn)` 派生
+        （`tactics.battle_seed`），所以拿这份快照重跑时**必须**用同一个 seed，否则推演出来的
+        最优步会和原对局不一样（`situation_bench` 那一套的 `--line` 复现就依赖它）。
+        """
         score, contested = self._scores(game)
-        self.event("turn", n=game.turn, p=game.current,
+        self.event("turn", n=game.turn, p=game.current, seed=game.seed,
                    gens=[serial_gen(g) for g in game.generals],
                    grain=[[r, c, v] for (r, c), v in sorted(game.grain.items()) if v],
                    score=score, contested=contested)
@@ -210,7 +332,11 @@ def view(path, brief=False):
     v = _View(header)
     mode, roles = _header_roles(header)
     ai = header.get("ai", {})
-    print(f"=== 录像 s{header['seed']} · {mode} · {roles} · {header['stamp']} ===")
+    seed = header.get("seed")
+    head = f"=== 录像 {mode} · {roles} · {header['stamp']} ==="
+    if seed is not None:
+        head = head.replace("录像 ", f"录像 s{seed} · ", 1)
+    print(head)
 
     for e in events:
         k = e["k"]
@@ -218,7 +344,7 @@ def view(path, brief=False):
             continue
         if k == "turn":
             cur = e["p"]
-            ver = ai.get(str(cur), "")
+            ver = _side_tag(header, cur)
             who = f"{FACTION_SHORT[cur]}（{ver}）" if ver else FACTION_SHORT[cur]
             print(f"\n--- 第 {e['n']} / {TURN_LIMIT} 回合 · {who} ---")
             print(f"  {FACTION_SHORT[0]}  {v.gen_line(e['gens'], 0)}")
@@ -286,7 +412,9 @@ def _battle_line(v, e):
 # --------------------------------------------------------------------------
 # 图形复盘：在棋盘上一帧一帧地放录像（← → 前后翻一步，不用进交战屏）
 # --------------------------------------------------------------------------
-_AUTO_HOLD = 16      # 自动播放时两帧之间停几帧（60fps 下约 0.27 秒）
+# 自动播放时两步之间停多久。**按毫秒算，不按帧**：`clock.tick(FPS)` 的 60 只是上限，
+# 手机上跑不到就整段变慢（跟 warlord.Battle.IMPACT_MS 同一个道理）。
+_AUTO_HOLD_MS = 270
 _HINT = "← → 前后一步　PgUp/PgDn 上/下一回合　空格 自动　Home/End 首尾　Esc 退出"
 # 复盘侧边栏里几处用到的颜色：跟 warlord.py 的配色对齐（那边的面板/描边/日志字号同色），
 # 集中在这里，免得同一块面板在两边各写一遍 RGB。
@@ -302,11 +430,25 @@ def _brief(text):
     return text.strip().lstrip(">↳").strip()
 
 
+def _side_tag(header, player):
+    """这一方在复盘文字里该标成什么 -> 「人」或版本名。
+
+    **人机局里人类那一方标「人」**：`start_match` 会把**两边**的 `ai_versions` 都填成同一版
+    （人类那格也填，免得 2P 切回来留旧值），所以光看 header 的 `ai` 会显示成"蜀=菊　魏=菊"——
+    看不出哪边是人在打。`human_side` 是"人类执哪一边"的唯一出处，用它把那格改写成「人」。
+    """
+    ai = header.get("ai", {})
+    if header.get("players") == 1 and header.get("human_side") == player:
+        return "人"
+    return ai.get(str(player), "")
+
+
 def _header_roles(header):
     """录像头部 -> (模式, 「蜀=菊　魏=梅」那行)。文字复盘和图形复盘共用同一套说法。"""
     mode = {1: "一人游玩", 2: "两人同机"}.get(header.get("players"), "?")
     ai = header.get("ai", {})
-    roles = "　".join(f"{FACTION_SHORT[int(k)]}={ai[k]}" for k in sorted(ai))
+    roles = "　".join(f"{FACTION_SHORT[int(k)]}={_side_tag(header, int(k))}"
+                      for k in sorted(ai))
     return mode, roles
 
 
@@ -570,7 +712,8 @@ class _Gui:
         self.timeline, self.frames = timeline, timeline.frames
         self.header, self.path = timeline.header, path
         self.meta = timeline.meta()
-        self.i, self.auto, self._wait = 0, False, _AUTO_HOLD
+        self.i, self.auto = 0, False
+        self._next_ms = 0                          # 自动播放时下一步的时刻（get_ticks）
         # 一帧的画面在**同一步**里是定死的（60fps 也只是反复画同一张），所以凡是
         # 只跟"第几步"有关的东西都算一次就存下来：装好的武将、比分、量好字号的那几行。
         self._synced = None                        # 已经装进 game 的是第几步
@@ -588,7 +731,7 @@ class _Gui:
         # 缓存结果——同一步被画 60 次也只算一次。
         self._real_scoreboard = self.game.scoreboard
         self.game.scoreboard = self._cached_score
-        self.panel = pygame.Rect(self.game.SIDEBAR_X, MARGIN, SIDEBAR, BOARD)
+        self.panel = pygame.Rect(self.game.SIDEBAR_X, MARGIN_Y, SIDEBAR, BOARD)
 
         self.screen = pygame.display.set_mode((WIN_W, WIN_H))
         pygame.display.set_caption(f"三国战棋 - 录像复盘 · {path.name}")
@@ -634,11 +777,10 @@ class _Gui:
                 if event.type == pg.KEYDOWN and not self._key(event.key):
                     pg.quit()
                     return 0
-            if self.auto and self.i < len(self.frames) - 1:
-                self._wait -= 1
-                if self._wait <= 0:
-                    self.i += 1
-                    self._wait = _AUTO_HOLD
+            now = pg.time.get_ticks()              # 每帧取一次，自动播放按墙上时钟推进
+            if self.auto and self.i < len(self.frames) - 1 and now >= self._next_ms:
+                self.i += 1
+                self._next_ms = now + _AUTO_HOLD_MS
             self._draw()
             pg.display.flip()
             self.clock.tick(FPS)
@@ -663,7 +805,7 @@ class _Gui:
             self.i = 0 if j is None else j
         elif key == pg.K_SPACE:
             self.auto = not self.auto
-            self._wait = _AUTO_HOLD
+            self._next_ms = pg.time.get_ticks() + _AUTO_HOLD_MS
         return True
 
     # ---------------- 画面 ----------------
@@ -885,7 +1027,7 @@ def play(path):
         import warlord
     except ImportError as exc:                     # 没装 pygame 也还能看文字复盘
         print(f"图形复盘需要 pygame（{exc}）。")
-        print("不想装的话，纯文字复盘一样能看：python replay.py 录像文件")
+        print(f"不想装的话，纯文字复盘一样能看：python replay.py {path} --text")
         return 1
     try:
         app = _Gui(timeline, Path(path), pygame, warlord)
@@ -898,12 +1040,38 @@ def play(path):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="看一份对局录像（JSONL）的复盘。")
-    parser.add_argument("path", help="录像文件路径（replays/ 下那些 .jsonl）")
-    parser.add_argument("--brief", action="store_true", help="只看每回合快照和终局")
+    parser.add_argument("path", nargs="?",
+                        help="录像文件路径（replays/ 下那些 .jsonl）")
+    parser.add_argument("--last", type=int, metavar="N",
+                        help="不看 path，改取**某一批**里的第 N 局（默认取最近那一批；"
+                             "配 `--batch` 指定哪一批）")
+    parser.add_argument("--batch", metavar="PID",
+                        help="跟 --last 一起用：去**这一批**（文件名里的 p<pid>，如 74792）里找，"
+                             "不给就取最近那一批")
+    parser.add_argument("--batches", action="store_true",
+                        help="列出 `replays/` 里现有的批次（新→旧）后就退出，不打开录像")
+    parser.add_argument("--text", "--no-gui", dest="text", action="store_true",
+                        help="不开窗口，只在命令行里看（默认是开窗口的图形复盘）")
+    parser.add_argument("--brief", action="store_true",
+                        help="文字复盘时只看每回合快照和终局（本就只走文字，不弹窗）")
     parser.add_argument("--gui", action="store_true",
-                        help="开窗口在棋盘上一步步看（← → 前后翻一步，不进交战屏）")
+                        help="开窗口在棋盘上一步步看（**现在是默认**，留着这条只为兼容老习惯）")
     args = parser.parse_args()
-    if args.gui:
+    if args.batches:
+        list_batches()
+        return
+    if args.batch is not None and args.last is None:
+        parser.error("--batch 要跟 --last 一起用（例如 --batch 74792 --last 9）；"
+                     "只想看看有哪些批次就用 --batches。")
+    if args.last is not None:
+        args.path = str(resolve_replay(args.last, batch=args.batch))
+        which = f"批次 p{_batch_id(args.batch)}" if args.batch else "最近一批"
+        print(f"{which}的第 {args.last} 局：{args.path}")
+    elif not args.path:
+        parser.error("要么给一个录像文件路径，要么用 --last N（配 --batch 指定批次）"
+                     "，要么用 --batches 列出有哪些批次。")
+    # 图形复盘是**默认**：除非明确要文字（`--text`），或要的 `--brief` 本来就是文字那一档。
+    if args.gui or not (args.text or args.brief):
         raise SystemExit(play(args.path))
     view(args.path, brief=args.brief)
 

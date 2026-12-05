@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pygame
 
 import stratagems as S
-import warlords as W
+import warlord as W
 from constants import (CELL, MARGIN, OBSTACLE, STRATAGEM_MOVE_COST,
                        STRATAGEM_STAMINA_COST, WIN_H, WIN_W)
 

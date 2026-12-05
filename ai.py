@@ -49,7 +49,7 @@ def ai_pump(game):
     game.ai_timer = AI_STEP_FRAMES
     if game.over:
         return
-    game.start_recording()        # 迟到的第一手：这一局有电脑（有的话），补开录像
+    game._maybe_record()          # 第一次真正走棋才开录像（见 `Game._maybe_record`：要等角色摆好）
     if game.battle is not None:
         battle_step(game.battle)
     elif game.is_ai():

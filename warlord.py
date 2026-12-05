@@ -24,7 +24,7 @@ from constants import (
     CITY, CITY_DEFENSE_MULT, DEFAULT_AI_VERSION,
     DEPLOY_COUNT, FACTION_SHORT, FPS, GRAIN_EAT_MAX, GRAIN_EVERY_TURNS, GRAIN_HEAL,
     GRAIN_PER_CITY, GRAIN_PER_STONE, GRAIN_TURN_FIRST, GRID, GeneralSpec, HUMAN,
-    LOSS_MAX_PER_MIGHT, MAP_FILE, MARGIN,
+    LOSS_MAX_PER_MIGHT, MAP_FILE, MARGIN_X, MARGIN_Y,
     MAX_STAMINA, MOVE_POINTS, OBSTACLE, P1, P2, PLAYER_COLOR, PLAYER_COLOR_DARK,
     PLAYER_NAME, REGEN, REPLAY, RETREAT_MAX, ROSTER_FILE, SCORE_GENERAL_BASE, SCORE_GRAIN,
     SCORE_TERRAIN, SIDEBAR, STRATAGEM_MOVE_COST, STRATAGEM_RANGE, STRATAGEM_STAMINA_COST,
@@ -46,26 +46,86 @@ def round_half_up(value):
     """
     return int(math.floor(value + 0.5))
 
+
+# --------------------------------------------------------------------------
+# 开窗：桌面上开窗口，手机上铺满屏
+# --------------------------------------------------------------------------
+# 安卓上 `set_mode` 拿到的是**屏幕的物理分辨率**（比如 2400×1080），而整个界面是按
+# 1160×680 的固定坐标画的。不给 SCALED 的话，游戏只占屏幕左上角一小块。
+#
+# `pygame.SCALED` 让 SDL 把这块逻辑画布**整体缩放**到实际窗口上，而且鼠标坐标
+# （`mouse.get_pos()` 与 `event.pos`）仍然报**逻辑坐标**——所以界面上所有点击判定
+# 一行都不用改。手机屏幕比 1160:680 更"宽"，缩放后会按比例留黑边（letterbox）。
+# **不能用 `sys.platform == "android"`**：p4a 编译的 CPython 里 `sys.platform` 就是
+# `'linux'`（host 是 `aarch64-linux-android`），那个判断在安卓上**永远为 False**。
+# 可靠的做法是看 `sys.getandroidapilevel` —— 那是 CPython 专为安卓加的，只在安卓上存在。
+_ON_PHONE = hasattr(sys, "getandroidapilevel")
+
+# 这一局要不要写录像文件。两个条件的**合取**：
+#   * `constants.REPLAY` —— 总开关（桌面上默认开）；
+#   * 不在手机上 —— 安卓上永远是关的。玩家在手机上翻不到 replays/ 那些文件
+#     （应用私有目录），记了只是白占空间，`Game.start_recording` 也就没有意义。
+# 之所以在这儿合并、而不是在 constants.py 里写 `REPLAY and not _ON_PHONE`：
+# constants.py 是「纯数据、不 import sys」的定位（config.py / ai.py 要能脱离
+# 图形环境单独跑），平台判断留在 warlord.py 这一层。
+_RECORDING_ENABLED = REPLAY and not _ON_PHONE
+
+
+def open_window(size, caption=""):
+    """开窗口。手机上加 SCALED，桌面上（开发/测试）保持原样。"""
+    if _ON_PHONE:
+        screen = pygame.display.set_mode(size, pygame.SCALED | pygame.FULLSCREEN)
+    else:
+        screen = pygame.display.set_mode(size)
+    if caption:
+        pygame.display.set_caption(caption)
+    return screen
+
 # --------------------------------------------------------------------------
 # 字体工具（需要 pygame）
 # --------------------------------------------------------------------------
 _font_cache = {}
 
+# **随包分发的中文字体**（`tools/build_fonts.py` 生成，见那里的注释）。安卓上没有
+# PingFang / 微软雅黑这些桌面字体，按名字一个个找会**全部落空**，最后落到 pygame
+# 默认字体——那个没有汉字，整个界面都成方框。所以先找自带的这两份。
+#
+# 打包时 `assets/` 跟着源码进 APK，路径和源码同一个根目录（p4a 的 private 目录），
+# 所以按 `__file__` 定位在所有平台上都成立。
+_FONT_DIR = Path(__file__).with_name("assets") / "fonts"
+_BUNDLED_FONTS = {False: "Chinese-Regular.ttf", True: "Chinese-Bold.ttf"}
+
+
+def _load_bundled_font(size, bold):
+    """自带的字体；没有（没跑过 build_fonts.py）就返回 None。"""
+    path = _FONT_DIR / _BUNDLED_FONTS[bold]
+    if not path.exists():
+        return None
+    try:
+        return pygame.font.Font(str(path), size)
+    except (OSError, pygame.error):
+        return None
+
 
 def get_font(size, bold=False):
-    """挑一个能显示中文的字体（macOS / Windows / Linux 常见字体依次尝试）。"""
+    """挑一个能显示中文的字体。
+
+    顺序：**自带的字体** -> 系统字体（桌面开发时用的）-> pygame 默认。
+    """
     key = (size, bold)
     if key in _font_cache:
         return _font_cache[key]
-    for name in ("PingFang SC", "Hiragino Sans GB", "Heiti SC", "STHeiti",
-                 "Songti SC", "Arial Unicode MS", "Microsoft YaHei", "SimHei",
-                 "Noto Sans CJK SC", "WenQuanYi Micro Hei"):
-        path = pygame.font.match_font(name, bold=bold)
-        if path:
-            font = pygame.font.Font(path, size)
-            break
-    else:
-        font = pygame.font.SysFont(None, size)
+    font = _load_bundled_font(size, bold)
+    if font is None:
+        for name in ("PingFang SC", "Hiragino Sans GB", "Heiti SC", "STHeiti",
+                     "Songti SC", "Arial Unicode MS", "Microsoft YaHei", "SimHei",
+                     "Noto Sans CJK SC", "WenQuanYi Micro Hei"):
+            path = pygame.font.match_font(name, bold=bold)
+            if path:
+                font = pygame.font.Font(path, size)
+                break
+        else:
+            font = pygame.font.SysFont(None, size)
     _font_cache[key] = font
     return font
 
@@ -188,8 +248,8 @@ class GrainPick:
 
     # ---------------- 操作 ----------------
     def box_rect(self):
-        return pygame.Rect(MARGIN + (BOARD - self.BOX_W) // 2,
-                           MARGIN + (BOARD - self.BOX_H) // 2,
+        return pygame.Rect(MARGIN_X + (BOARD - self.BOX_W) // 2,
+                           MARGIN_Y + (BOARD - self.BOX_H) // 2,
                            self.BOX_W, self.BOX_H)
 
     def button_rect(self, index):
@@ -248,7 +308,7 @@ class GrainPick:
     def draw(self, screen, mouse_pos):
         veil = pygame.Surface((BOARD, BOARD), pygame.SRCALPHA)
         veil.fill((8, 8, 12, 176))            # 压暗棋盘，注意力落到弹窗上
-        screen.blit(veil, (MARGIN, MARGIN))
+        screen.blit(veil, (MARGIN_X, MARGIN_Y))
         box = self.box_rect()
         pygame.draw.rect(screen, C_PANEL, box, border_radius=12)
         pygame.draw.rect(screen, C_GRAIN, box, 2, border_radius=12)
@@ -346,8 +406,8 @@ class CunningPick:
 
     # ---------------- 操作 ----------------
     def box_rect(self):
-        return pygame.Rect(MARGIN + (BOARD - self.BOX_W) // 2,
-                           MARGIN + (BOARD - self.BOX_H) // 2,
+        return pygame.Rect(MARGIN_X + (BOARD - self.BOX_W) // 2,
+                           MARGIN_Y + (BOARD - self.BOX_H) // 2,
                            self.BOX_W, self.BOX_H)
 
     def row_rect(self, index):
@@ -391,7 +451,7 @@ class CunningPick:
     def draw(self, screen, mouse_pos):
         veil = pygame.Surface((BOARD, BOARD), pygame.SRCALPHA)
         veil.fill((8, 8, 12, 150))            # 比粮草那个淡一点：挑计谋时得看得见棋盘
-        screen.blit(veil, (MARGIN, MARGIN))
+        screen.blit(veil, (MARGIN_X, MARGIN_Y))
         box = self.box_rect()
         pygame.draw.rect(screen, C_PANEL, box, border_radius=12)
         pygame.draw.rect(screen, C_CUNNING, box, 2, border_radius=12)
@@ -585,7 +645,7 @@ class CunningAim:
         text = self.hint()
         font = fit_font(text, BOARD - 40, start=14, min_size=10, bold=False)
         surf = font.render(text, True, (238, 230, 250))
-        box = surf.get_rect(midbottom=(MARGIN + BOARD // 2, MARGIN + BOARD - 14)).inflate(28, 14)
+        box = surf.get_rect(midbottom=(MARGIN_X + BOARD // 2, MARGIN_Y + BOARD - 14)).inflate(28, 14)
         bg = pygame.Surface(box.size, pygame.SRCALPHA)
         bg.fill((22, 16, 32, 214))
         screen.blit(bg, box.topleft)
@@ -618,7 +678,7 @@ class Game:
     SCORE_ROW_PITCH = 19
     SCORE_LABEL_W = 54      # 左边名目那一列（总分 / 将领分 / 地盘分）
 
-    SIDEBAR_X = MARGIN * 2 + BOARD   # 侧边栏左边界
+    SIDEBAR_X = MARGIN_X * 2 + BOARD   # 侧边栏左边界
 
     def __init__(self, seed=None):
         self.seed = seed                  # 记住种子：录像头部要写它（按 R 重开也沿用同一个）
@@ -675,6 +735,7 @@ class Game:
         game.controllers = {P1: HUMAN, P2: HUMAN}
         game.ai_versions = {P1: DEFAULT_AI_VERSION, P2: DEFAULT_AI_VERSION}
         game.recorder = None
+        game.replay_ok = False            # 复盘壳子从不录像（它只是拿来画的）
         return game
 
     # ---------------- 开局 ----------------
@@ -682,6 +743,11 @@ class Game:
         # 配置都先读好、校好，再动对局状态；配置有问题时当前对局原样保留
         grid, places = self.load_map()
         roster = self.load_roster()
+        # **把随机数发生器拨回种子那一刻**：这样"同一个种子 = 同一局"（同一张地图的同一批出生点、
+        # 同一批分将），按 R 重开就是**重演这一局**、而不是换一副牌。`self.seed` 为 None 时才不重置
+        # （那种局本来就没有"可复现"可言，见 `main` 与 `eval/` 里的对战脚本都会显式给种子）。
+        if self.seed is not None:
+            self.rng = random.Random(self.seed)
         spawns = pick_spawns(grid, self.rng)   # 出生点不在地图里，开局随机分
         self.grid, self.roster, self.places, self.spawns = grid, roster, places, spawns
         self.generals = []
@@ -701,6 +767,7 @@ class Game:
         self.aim = None                   # 用计的瞄准态（CunningAim）；None = 没在瞄准
         self.roster_scroll = 0            # 武将总览滚到第几行开始显示（人多时才有用）
         self.ai_timer = AI_STEP_FRAMES    # 电脑下一步还要等几帧
+        self.replay_ok = True             # 这一局要不要录像（测试台借局面推演时关掉，见 analysis/offense_bench）
         self.push_log("新的一局开始，玩家一先行。")
         self.create_generals()
         self.start_turn(announce=False)
@@ -710,6 +777,12 @@ class Game:
 
         `ai_version` 只给 1P 用——单机时两边（人类那一边也填上，免得从 2P 切回来还留着旧值）
         都记成这个版本，`ai_versions` 就是"某一方在用哪版电脑"的唯一出处。
+
+        **这里不再开录像**（`start_recording` 改由第一次真正走棋时触发，见 `_maybe_record`）：
+        录像的文件名和 header 里的双方标签都按 `controllers` / `ai_versions` 现取，而**对战脚本
+        和测试台习惯在 `start_match` 之后才摆这两样**（`eval/ai_match.py` 就是 `start_match(2)`
+        再改 `controllers`）。这里开录的话，录到的永远是"人vs人"（`start_match` 那一刻的 2P 默认值）——
+        实测 3 批共 120 局全被记成了人vs人。挪到走棋时开，那一���这些早就定好了。
         """
         self.new_game()                   # 先把新的地图/武将读好，失败就不会动到控制器
         self.players = players
@@ -723,15 +796,38 @@ class Game:
             self.controllers = {P1: HUMAN, P2: HUMAN}
             self.ai_versions = {P1: DEFAULT_AI_VERSION, P2: DEFAULT_AI_VERSION}
         self.ai_timer = AI_STEP_FRAMES
-        self.start_recording()            # 有电脑参与就自动记一份录像（见 REPLAY）
+        # **录像不在这里开**：见本函数 docstring——要等 controllers / ai_versions 摆好，
+        # 由第一次真正走棋时的 `_maybe_record` 触发。
+
+    def _maybe_record(self):
+        """**第一次真正走棋时**才开录像（幂等：已经有一份就什么都不做）。
+
+        为什么要拖到这时候：
+          * 文件名和 header 的双方标签读 `controllers` / `ai_versions`，而对战脚本
+            （`eval/ai_match.py`）和测试台习惯在 `start_match` 之后才摆它们；
+          * 走位 / 交战这些**人机共用**的方法都经由这里（见 `walk` 与 `Battle` 的入口），
+            所以真人对着屏幕下的第一手、或第一次 `ai_pump`，都会把它叫起来。
+
+        `replay_ok` 是"这一局要不要录像"的开关（默认开）：**测试台**借一个局面推演走法，
+        本来就不是真打一局，录下来没人看、还往 `replays/` 堆垃圾——它建局时关掉（见
+        `analysis/offense_bench.py` 的 `build_game`）。
+        """
+        if _RECORDING_ENABLED and self.replay_ok and self.recorder is None:
+            self.recorder = Recorder(self)
+            self.record_turn()
 
     def start_recording(self, path=None):
-        """开一份录像（有电脑参与才开）；已经有一份就静默跳过，免得连开两局时重复写。
+        """**显式**开一份录像（不传 `path` 就按当时局面自动起名）；已有就静默跳过。
 
-        录像总是在**第 1 回合刚开局**时开（`start_match` 里，或迟一点到第一次 `ai_pump`），
-        所以这里顺手补一条当前回合的快照——否则第 1 回合的动作会没有抬头。
+        **对局的自动录像不走这里**，走 `_maybe_record`（它专门等到第一次走棋，理由见那里的说明）。
+        这个函数留给需要**指定文件名**的调用方（比如"另存一份"这类）。
+
+        开录时顺手补一条当前回合快照——否则第 1 回合的动作会没有抬头。
+
+        **人机对战和 2P 同机都录**。人类走子一样会被记下来：记录写在 `walk()` / 交战动作
+        这些**人类与电脑共用**的方法里，不依赖谁在做决定。
         """
-        if REPLAY and self.recorder is None and AI in self.controllers.values():
+        if _RECORDING_ENABLED and self.replay_ok and self.recorder is None:
             self.recorder = Recorder(self, path)
             self.record_turn()
 
@@ -1030,6 +1126,7 @@ class Game:
 
     def walk(self, gen, row, col, steps, carry=0):
         """真正落地：从出发点取粮，走到目的地后**当场卸下**、并入那一格的粮堆。"""
+        self._maybe_record()                  # 人机共用：真人下的第一手也要把录像开起来
         # 武将只是脚夫、不是粮仓：粮草从不带在身上，所以这一趟的净效果就是挪一格
         orig = gen.pos                        # 出发点：录像里记下从哪走到哪
         picked = self.take_grain(gen.row, gen.col, carry) if carry > 0 else 0
@@ -1240,7 +1337,7 @@ class Game:
 
     # ---------------- 绘制 ----------------
     def cell_rect(self, row, col):
-        return pygame.Rect(MARGIN + col * CELL, MARGIN + row * CELL, CELL, CELL)
+        return pygame.Rect(MARGIN_X + col * CELL, MARGIN_Y + row * CELL, CELL, CELL)
 
     def draw(self, screen, mouse_pos, buttons):
         screen.fill(C_BG)
@@ -1255,7 +1352,7 @@ class Game:
 
     def hovered_cell(self, mouse_pos):
         """鼠标落在棋盘上就是 (行, 列)，否则 None。"""
-        x, y = mouse_pos[0] - MARGIN, mouse_pos[1] - MARGIN
+        x, y = mouse_pos[0] - MARGIN_X, mouse_pos[1] - MARGIN_Y
         if 0 <= x < BOARD and 0 <= y < BOARD:
             return y // CELL, x // CELL
         return None
@@ -1290,7 +1387,7 @@ class Game:
             for (r, c) in self.aim.highlight():
                 x, y = c * CELL, r * CELL
                 pygame.draw.rect(overlay, (*C_CUNNING, 96), (x, y, CELL, CELL))
-        screen.blit(overlay, (MARGIN, MARGIN))
+        screen.blit(overlay, (MARGIN_X, MARGIN_Y))
 
         # --- 武将（同格站两名时左右分栏）---
         for (r, c), gens in self.garrisons().items():
@@ -1422,7 +1519,7 @@ class Game:
 
         必须和 draw_sidebar 的排布对齐：点「吃粮」按钮要用同一个位置算矩形。
         """
-        y = MARGIN + 14 + 32                      # 标题
+        y = MARGIN_Y + 14 + 32                      # 标题
         return y + (30 if self.over else 22 + 30)  # 结束横幅 / 回合行 + 行动方行
 
     def info_col_w(self):
@@ -1485,8 +1582,8 @@ class Game:
         self.aim = None
 
     def draw_sidebar(self, screen, mouse_pos, buttons):
-        x0 = MARGIN * 2 + BOARD
-        panel = pygame.Rect(x0, MARGIN, SIDEBAR, BOARD)
+        x0 = MARGIN_X * 2 + BOARD
+        panel = pygame.Rect(x0, MARGIN_Y, SIDEBAR, BOARD)
         pygame.draw.rect(screen, C_PANEL, panel, border_radius=10)
 
         y = panel.top + 14
@@ -1563,7 +1660,7 @@ class Game:
             text = self.banner[0]
             font = get_font(20, bold=True)
             surf = font.render(text, True, (255, 246, 214))
-            box = surf.get_rect(center=(MARGIN + BOARD // 2, MARGIN + 30)).inflate(28, 16)
+            box = surf.get_rect(center=(MARGIN_X + BOARD // 2, MARGIN_Y + 30)).inflate(28, 16)
             bg = pygame.Surface(box.size, pygame.SRCALPHA)
             bg.fill((18, 18, 24, 214))
             screen.blit(bg, box.topleft)
@@ -1713,7 +1810,10 @@ class Battle:
 
     (PICK_DEFENDER, READY, IMPACT,
      CHOOSE_ATK, CHOOSE_DFD, RETREAT_PICK, OVER) = range(7)
-    IMPACT_FRAMES = 42                     # 掉血动画时长（帧，60fps 约 0.7 秒）
+    # 掉血动画时长。**按毫秒算，不按帧**：`clock.tick(FPS)` 里的 60 只是上限，
+    # 手机跑不到就整段变慢（见 impact_progress 的注释）。0.7 秒 = 42 帧 @60fps。
+    IMPACT_MS = 700
+    SHAKE_STEP = 40                        # 卡片抖动每 40ms 换一个偏移，抖完 8 个共 320ms
     SHAKE = (0, -4, 3, -3, 2, -2, 1, 0)    # 掉血瞬间卡片的抖动偏移
     HIST_ROWS = 5                          # 战斗过程一屏显示几回合（多出来的可以翻）
 
@@ -1740,7 +1840,8 @@ class Battle:
         self.round = 0
         self.rounds = []                      # 每回合一条战报，见 roll()
         self.scroll = 0                       # 战斗过程往上翻了几回合（0 = 贴着最新一条）
-        self.timer = 0
+        self.timer = 0                        # 掉血动画倒计时（毫秒），见 impact_progress
+        self._last_ms = None                  # 上一帧的时刻，算这帧过了多少毫秒用
         self.atk_retreated = False            # 攻方退过，就不再进占这一格
         self.retreat_choices = []             # RETREAT_PICK 阶段可点的 (落脚点, 步数)
         self.retreat_from = None              # 从哪个状态点进撤退选择的（"再想想"用）
@@ -1771,6 +1872,7 @@ class Battle:
         self.round = 0
         self.scroll = 0
         self.timer = 0
+        self._last_ms = None
         self.state = self.CHOOSE_ATK if self.fight_no > 1 else self.READY
         if self.state == self.CHOOSE_ATK:
             self.hint = (f"第 {self.fight_no} 场：{defender.name} 接着迎战。"
@@ -1843,13 +1945,34 @@ class Battle:
             self.recorder.battle("roll", round=self.round, atk=self.atk.name,
                                  dfd=self.dfd.name, atk_loss=atk_loss, dfd_loss=dfd_loss,
                                  atk_hp=self.atk.stamina, dfd_hp=self.dfd.stamina)
-        self.state, self.timer = self.IMPACT, self.IMPACT_FRAMES
+        self.state = self.IMPACT
+        self.timer = self.IMPACT_MS           # 倒计时，单位毫秒
+        self._last_ms = None                  # 上一帧的时刻。None = 下一帧才开始计（见 update）
 
-    def update(self):
-        """掉血动画放完后决定下一步：有人下场就换人/收场，否则交给双方做选择。"""
+    def impact_progress(self):
+        """掉血动画走到几成了（0 -> 1），纯读 `timer`，不推进它。
+
+        以前是 `timer` 每帧减 1、总长 42 帧，等于假定"每秒 60 帧"。可 `clock.tick(FPS)`
+        里的 60 只是**上限**：手机掉到 30 甚至 20 帧，同样 42 帧就要放 1.4~2.1 秒，动画
+        整体拖成慢动作。现在 `timer` 存的是毫秒，由 update 按真实帧间隔扣。
+        """
+        return min(1.0, max(0.0, 1 - self.timer / self.IMPACT_MS))
+
+    def update(self, dt=None):
+        """掉血动画放完后决定下一步：有人下场就换人/收场，否则交给双方做选择。
+
+        `dt` 是这帧过了多少毫秒，不传就按墙上时钟（图形界面走这条）。无头跑整局的
+        测试台（`smoke_test.py`、`analysis/`、`eval/`）传一个大数，让动画一帧放完；
+        否则它们空转 700ms 等动画，整局会慢得没法跑。
+        """
         if self.state != self.IMPACT:
             return
-        self.timer -= 1
+        if dt is None:
+            # 收到 IMPACT 的那一帧只是在画，动画还没开始走，所以那一帧不算间隔
+            now = pygame.time.get_ticks()
+            dt = 0 if self._last_ms is None else now - self._last_ms
+            self._last_ms = now
+        self.timer -= dt
         if self.timer > 0:
             return
         if not self.atk.alive or not self.dfd.alive:
@@ -2188,9 +2311,10 @@ class Battle:
         rect = self.card_rect(gen)
         if self.state != self.IMPACT or not self.rounds:
             return rect, None
-        progress = 1 - self.timer / self.IMPACT_FRAMES
-        if self.timer > self.IMPACT_FRAMES - len(self.SHAKE):
-            rect = rect.move(self.SHAKE[self.IMPACT_FRAMES - self.timer], 0)
+        progress = self.impact_progress()
+        elapsed = self.IMPACT_MS - self.timer           # 已放了多久（毫秒）
+        if elapsed < len(self.SHAKE) * self.SHAKE_STEP:
+            rect = rect.move(self.SHAKE[int(elapsed) // self.SHAKE_STEP], 0)
         return rect, progress
 
     def draw_card(self, screen, gen, side_label):
@@ -2381,12 +2505,12 @@ class Battle:
 # 主循环
 # --------------------------------------------------------------------------
 def make_buttons():
-    x0 = MARGIN * 2 + BOARD
+    x0 = MARGIN_X * 2 + BOARD
     w = SIDEBAR - 32
     labels = [("结束回合 (空格)", "end"), ("重新开局 (R)", "restart"), ("退出 (ESC)", "quit")]
     rects = []
     # 从面板底部往上排，与 draw_sidebar 保持一致
-    panel_bottom = MARGIN + BOARD
+    panel_bottom = MARGIN_Y + BOARD
     for i, (label, key) in enumerate(reversed(labels)):
         top = panel_bottom - 14 - (i + 1) * 44
         rects.append((label, pygame.Rect(x0 + 16, top, w, 36), key))
@@ -2396,8 +2520,7 @@ def make_buttons():
 def show_config_error(exc):
     """开局就读不到合法配置：开个小窗把原因显示出来，等玩家关掉。"""
     pygame.init()
-    screen = pygame.display.set_mode((780, 420))
-    pygame.display.set_caption("三国战棋 - 配置有误")
+    screen = open_window((780, 420), "三国战棋 - 配置有误")
     clock = pygame.time.Clock()
     font = get_font(15)
 
@@ -2524,7 +2647,7 @@ def menu_screen(screen, clock, title, options, foot):
 def handle_game_event(game, event, buttons):
     """处理一个 pygame 事件（棋盘 / 交战屏 / 各种弹窗都归这里）。-> None / "menu" / "quit"。
 
-    主程序 `play_match` 和进攻策略测试台（`offense_bench.py`）**共用这一套**：键盘鼠标的归属规则只写
+    主程序 `play_match` 和进攻策略测试台（`analysis/offense_bench.py`）**共用这一套**：键盘鼠标的归属规则只写
     一份，测试台里守方的点选、弹窗、结束回合就跟正式对局一模一样。返回 `"menu"` 表示该退回选择屏
     （主程序按 R）、`"quit"` 表示退出程序（ESC / 关窗口）；其余返回 None，调用方继续跑。
     """
@@ -2580,7 +2703,7 @@ def handle_game_event(game, event, buttons):
             game.aim.cancel()
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             mx, my = event.pos
-            board_x, board_y = mx - MARGIN, my - MARGIN
+            board_x, board_y = mx - MARGIN_X, my - MARGIN_Y
             if 0 <= board_x < BOARD and 0 <= board_y < BOARD:
                 game.aim.handle_click(board_y // CELL, board_x // CELL)
         return None
@@ -2625,7 +2748,7 @@ def handle_game_event(game, event, buttons):
                 return None
             # 按钮都在右侧面板里（x 远大于棋盘右边界），所以落不到按钮上的点击
             # 只要在棋盘矩形内就交给棋盘；别再按 y 去卡，否则最下面几行点不到。
-            board_x, board_y = mx - MARGIN, my - MARGIN
+            board_x, board_y = mx - MARGIN_X, my - MARGIN_Y
             if 0 <= board_x < BOARD and 0 <= board_y < BOARD:
                 game.handle_board_click(board_y // CELL, board_x // CELL)
     return None
@@ -2661,8 +2784,15 @@ def play_match(screen, clock, game, buttons):
 
 
 def main():
+    # **给这一局生成一颗种子**：出生点分配（`pick_spawns`）和战斗掷骰都走 `self.rng`，以前
+    # `Game()` 不传种子（`random.Random(None)` 用系统熵），于是 `self.seed` 一直是 None——录像
+    # 头部写不出种子、事后没法按种子复现对局。这里取一颗记下来，`new_game` 按它分出生点，
+    # **按 R 重开沿用同一颗**（`Game.__init__` 记着 `self.seed`，`new_game` 拿它重置 rng，
+    # 所以重开是**重演同一局**）。
+    # 取 **5 位以内正整数**（1~99999）：能从录像文件名/复盘抬头直接读出来、口头也好念。
+    seed = random.randint(1, 99999)
     try:
-        game = Game()                         # 先确认配置没问题，再开窗口
+        game = Game(seed)                     # 先确认配置没问题，再开窗口
     except ConfigError as exc:
         print(f"配置有误：{exc}", file=sys.stderr)
         for path in (MAP_FILE, ROSTER_FILE):
@@ -2672,8 +2802,7 @@ def main():
         sys.exit(1)
 
     pygame.init()
-    screen = pygame.display.set_mode((WIN_W, WIN_H))
-    pygame.display.set_caption("三国战棋 - 10x10 回合制对战")
+    screen = open_window((WIN_W, WIN_H), "三国战棋 - 10x10 回合制对战")
     clock = pygame.time.Clock()
 
     buttons = make_buttons()
